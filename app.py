@@ -6,8 +6,8 @@ import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
 from statsmodels.tsa.stattools import grangercausalitytests
-import shap
-from xgboost import XGBRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
 
 
 def dtw(a, b, window):
@@ -46,21 +46,22 @@ def analyse(prices, max_lag, roll):
 
 
 def ml_model(prices, lead, follow, max_lag):
-    """XGBoost: can the leader's past returns predict the follower's next move?"""
+    """Random Forest: can the leader's past returns predict the follower's next move?"""
     r = np.log(prices).diff().dropna()
     X = pd.DataFrame({f"{lead} lag{k}": r[lead].shift(k) for k in range(1, max_lag + 1)})
     X[f"{follow} lag1"] = r[follow].shift(1)
     d = X.assign(y=r[follow]).dropna()
     cut = int(len(d) * 0.7)  # time-ordered split, no shuffling
     train, test = d.iloc[:cut], d.iloc[cut:]
-    model = XGBRegressor(n_estimators=150, max_depth=3, learning_rate=0.05,
-                         subsample=0.8, random_state=0)
+    model = RandomForestRegressor(n_estimators=200, max_depth=4,
+                                  min_samples_leaf=5, random_state=0)
     model.fit(train.drop(columns="y"), train["y"])
     x_test = test.drop(columns="y")
     pred = model.predict(x_test)
     accuracy = float(np.mean(np.sign(pred) == np.sign(test["y"])))
     baseline = float(max(np.mean(test["y"] > 0), np.mean(test["y"] <= 0)))
-    impact = np.abs(shap.TreeExplainer(model).shap_values(x_test)).mean(axis=0)
+    impact = permutation_importance(model, x_test, test["y"], n_repeats=10,
+                                    random_state=0).importances_mean
     return accuracy, baseline, pd.Series(impact, index=x_test.columns)
 
 
@@ -147,7 +148,7 @@ else:
     else:
         st.plotly_chart(network(strong, list(prices.columns)))
 
-    st.subheader("Machine learning check (XGBoost + SHAP)")
+    st.subheader("Machine learning check (Random Forest + permutation importance)")
     st.write("Trained on the first 70% of the history and tested on the last 30%. "
              "A model only adds value if it beats the baseline.")
     results, shap_top = [], None
@@ -165,4 +166,4 @@ else:
     imp = shap_top[1].sort_values()
     st.plotly_chart(go.Figure(go.Bar(x=imp.values, y=imp.index, orientation="h",
                                      marker_color="#1f7a72")))
-    st.caption("Longer bars mean that input changes the model's prediction more.")
+    st.caption("Longer bars mean that shuffling that input hurts the model more, so it matters more.")
