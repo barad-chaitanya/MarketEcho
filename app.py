@@ -2,12 +2,18 @@
 from itertools import permutations
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
-import yfinance as yf
-from statsmodels.tsa.stattools import grangercausalitytests
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.inspection import permutation_importance
+
+MISSING = []
+try:
+    from statsmodels.tsa.stattools import grangercausalitytests
+except ImportError:
+    MISSING.append("statsmodels")
+try:
+    from sklearn.ensemble import RandomForestRegressor
+    from sklearn.inspection import permutation_importance
+except ImportError:
+    MISSING.append("scikit-learn")
 
 
 def dtw(a, b, window):
@@ -66,23 +72,48 @@ def ml_model(prices, lead, follow, max_lag):
 
 
 def network(table, names):
+    """Draw the lead-lag network as inline SVG (no plotting library needed)."""
     angle = np.linspace(0, 2 * np.pi, len(names), endpoint=False)
-    pos = {n: (np.cos(a), np.sin(a)) for n, a in zip(names, angle)}
-    fig = go.Figure(go.Scatter(
-        x=[pos[n][0] for n in names], y=[pos[n][1] for n in names],
-        mode="markers+text", text=names, textposition="top center",
-        marker=dict(size=28, color="#1f7a72")))
+    pos = {n: (200 + 130 * np.cos(a), 160 + 110 * np.sin(a)) for n, a in zip(names, angle)}
+    svg = ['<svg viewBox="0 0 400 320" width="100%" style="max-width:560px">',
+           '<defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="4" '
+           'orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#e07a3f"/></marker></defs>']
     for _, r in table.iterrows():
         (x0, y0), (x1, y1) = pos[r.Leader], pos[r.Follower]
-        fig.add_annotation(x=x1, y=y1, ax=x0, ay=y0, xref="x", yref="y",
-                           axref="x", ayref="y", arrowhead=3, arrowcolor="#e07a3f", arrowwidth=2,
-                           standoff=14, text="")
-    fig.update_xaxes(visible=False, range=[-1.4, 1.4])
-    fig.update_yaxes(visible=False, range=[-1.4, 1.4])
-    return fig
+        d = max(((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5, 1)
+        ex, ey = x1 - (x1 - x0) / d * 24, y1 - (y1 - y0) / d * 24
+        svg.append(f'<line x1="{x0:.0f}" y1="{y0:.0f}" x2="{ex:.0f}" y2="{ey:.0f}" '
+                   'stroke="#e07a3f" stroke-width="2" marker-end="url(#ar)"/>')
+    for n, (x, y) in pos.items():
+        svg.append(f'<circle cx="{x:.0f}" cy="{y:.0f}" r="20" fill="#1f7a72"/>'
+                   f'<text x="{x:.0f}" y="{y + 4:.0f}" font-size="11" fill="white" '
+                   f'text-anchor="middle">{n[:6]}</text>')
+    return "".join(svg) + "</svg>"
+
+
+def heatmap(grid):
+    """Correlation heatmap as a coloured HTML table."""
+    rows = ["<table style='border-collapse:collapse'><tr><th></th>" +
+            "".join(f"<th style='padding:6px 10px'>{c}</th>" for c in grid.columns) + "</tr>"]
+    for lead in grid.index:
+        cells = ""
+        for fol in grid.columns:
+            v = grid.loc[lead, fol]
+            if pd.isna(v):
+                cells += "<td style='background:#8884;padding:8px'></td>"
+            else:
+                rgb = "31,122,114" if v > 0 else "224,122,63"
+                cells += (f"<td style='background:rgba({rgb},{min(abs(v) * 3, 1):.2f});"
+                          f"padding:8px;text-align:center'>{v:.2f}</td>")
+        rows.append(f"<tr><th style='padding:6px 10px'>{lead}</th>{cells}</tr>")
+    return "".join(rows) + "</table>"
 
 
 st.set_page_config(page_title="LeadLagLens", layout="wide")
+if MISSING:
+    st.error("Missing packages: " + ", ".join(MISSING) +
+             ". Add them to requirements.txt (exact name, main folder), then reboot the app.")
+    st.stop()
 st.markdown("""<style>
 .hero{background:linear-gradient(120deg,#123c4a,#1f7a72);padding:2rem;border-radius:18px;margin-bottom:1.5rem}
 .hero h1{color:#fff;margin:0;padding:0}.hero p{color:#d5f2ec;margin:.4rem 0 0}
@@ -116,6 +147,11 @@ else:
         st.caption("Demo on synthetic data: B is built to follow A by 2 days.")
     elif source == "Yahoo Finance":
         symbols = [t.strip().upper() for t in tickers.split(",") if t.strip()]
+        try:
+            import yfinance as yf
+        except ImportError:
+            st.error("yfinance is missing. Add it to requirements.txt.")
+            st.stop()
         prices = yf.download(symbols, period=period, auto_adjust=True)["Close"]
     elif file:
         prices = pd.read_csv(file, index_col=0, parse_dates=True).sort_index()
@@ -138,15 +174,13 @@ else:
     st.dataframe(table, hide_index=True)
     st.subheader("Correlation heatmap (row leads column)")
     grid = table.pivot(index="Leader", columns="Follower", values="Correlation")
-    st.plotly_chart(go.Figure(go.Heatmap(
-        z=grid.values, x=grid.columns, y=grid.index,
-        colorscale="Tealrose", zmid=0)))
+    st.markdown(heatmap(grid), unsafe_allow_html=True)
     st.subheader("Lead-lag network")
     strong = table[table["Adjusted p"] < 0.05]
     if strong.empty:
         st.info("No pair passed the adjusted 5% significance test.")
     else:
-        st.plotly_chart(network(strong, list(prices.columns)))
+        st.markdown(network(strong, list(prices.columns)), unsafe_allow_html=True)
 
     st.subheader("Machine learning check (Random Forest + permutation importance)")
     st.write("Trained on the first 70% of the history and tested on the last 30%. "
@@ -164,6 +198,5 @@ else:
     st.dataframe(pd.DataFrame(results), hide_index=True)
     st.subheader(f"What drives the prediction? ({shap_top[0]})")
     imp = shap_top[1].sort_values()
-    st.plotly_chart(go.Figure(go.Bar(x=imp.values, y=imp.index, orientation="h",
-                                     marker_color="#1f7a72")))
+    st.bar_chart(imp, horizontal=True, color="#1f7a72")
     st.caption("Longer bars mean that shuffling that input hurts the model more, so it matters more.")
